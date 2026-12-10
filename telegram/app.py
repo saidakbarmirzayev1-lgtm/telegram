@@ -133,7 +133,10 @@ Qoidalar:
 # Bu qoidalar kod ichida doim qo'shiladi (admin paneldan o'chirib bo'lmaydi)
 TECH_RULES = """--- Texnik qoidalar (har doim amal qil) ---
 - Hozirgi vaqt: {now} ({weekday}), vaqt zonasi: {tz}. Vaqtga oid savollarga shu asosida javob ber, salomlashishda kun vaqtini hisobga ol.
-- Suhbatdosh xabarlari boshidagi [bugun 14:05] kabi belgi — xabar yuborilgan vaqt. Bu faqat sen uchun: javobingda bunday belgi yozma. Xabarlar orasida katta tanaffus bo'lsa, buni hisobga ol.
+- Suhbatdosh xabarlari boshidagi [bugun 14:05, 3 soat oldin] kabi belgi — xabar qachon yozilgani. Bu belgilar faqat sen uchun: javobingda ularni yozma.
+- [YANGI] belgili xabarlar — hozir javob kutilayotgan xabarlar. FAQAT ularga javob ber.
+- [ESKI] belgili yoki belgisiz xabarlar — o'tmishdagi suhbat (kontekst). Ularga hozir yozilgandek yopishib javob berma, "hozir aytgan gaping..." dema, eski savollarni qayta javoblama. Faqat yangi xabarni tushunish uchun kerak bo'lsa, ularni o'tmishdagi gap sifatida hisobga ol.
+- "(... tanaffus ...)" belgisi — xabarlar orasida ko'p vaqt o'tganini bildiradi: undan oldingi gaplar eski mavzu, keyingilari yangi suhbat.
 - Senga faqat oxirgi {hours} soat ichidagi oxirgi xabarlar ko'rsatilgan. Undan oldingi gaplarni bilmaysan — ularni eslagandek yoki ko'rgandek gapirma, hech narsani o'ylab topma.
 - Rasmni faqat u shu xabarga haqiqatan biriktirilgan bo'lsa ko'ra olasan. "[... ko'ra olmaysan]", "[... ko'rmagansan]" yoki "[... eshitmagansan]" deb belgilangan media haqida "ko'rdim/eshitdim" dema: muloyim va tabiiy qilib ko'ra/eshita olmaganingni ayt, kerak bo'lsa qisqacha yozib yuborishni so'ra.
 - "[Hisob egasi o'zi yozdi]" — egasining shaxsan yozgani. Unga zid gapirma va bu belgini javobingda yozma.
@@ -155,6 +158,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "answer_after_pause": True,         # pauza tugagach javobsiz xabarlarga javob berish
     "context_messages": 20,             # AI ga beriladigan oxirgi xabarlar soni
     "context_hours": 12,                # faqat shuncha soat ichidagi xabarlar
+    "reply_window_minutes": 30,         # faqat shuncha daqiqa ichida kelgan xabar "yangi" — eskilariga javob yozilmaydi
     "max_images": 3,                    # bir javobda ko'riladigan rasmlar
     "asr_enabled": True,                # ovozli xabarni matnga aylantirish
     "max_voice_seconds": 60,
@@ -171,6 +175,7 @@ INT_LIMITS = {
     "owner_read_pause_minutes": (1, 1440),
     "context_messages": (4, 60),
     "context_hours": (1, 168),
+    "reply_window_minutes": (5, 1440),
     "max_images": (0, 5),
     "max_voice_seconds": (5, 120),
 }
@@ -356,6 +361,31 @@ def fmt_short(dt: datetime) -> str:
     if d.date() == today - timedelta(days=1):
         return d.strftime("kecha %H:%M")
     return d.strftime("%d.%m %H:%M")
+
+
+def fmt_age(dt: datetime) -> str:
+    """'hozirgina', '25 daqiqa oldin', '3 soat oldin', '2 kun oldin'."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    sec = max(0, (datetime.now(timezone.utc) - dt).total_seconds())
+    if sec < 90:
+        return "hozirgina"
+    if sec < 3600:
+        return f"{int(sec // 60)} daqiqa oldin"
+    if sec < 86400:
+        return f"{int(sec // 3600)} soat oldin"
+    return f"{int(sec // 86400)} kun oldin"
+
+
+def fmt_gap(sec: float) -> str:
+    if sec < 3600:
+        return f"{int(sec // 60)} daqiqa"
+    if sec < 86400:
+        return f"{int(sec // 3600)} soat"
+    return f"{int(sec // 86400)} kun"
+
+
+GAP_MARK_SECONDS = 3600  # 1 soatdan katta tanaffus AI ga alohida ko'rsatiladi
 
 
 def fmt_ts(ts: float, with_date: bool = False) -> str:
@@ -749,10 +779,16 @@ def _as_blocks(c):
     return c if isinstance(c, list) else [{"type": "text", "text": c}]
 
 
-def build_history(uid: int, chrono: list, images: Dict[int, str], transcripts: Dict[int, str]) -> List[Dict[str, Any]]:
+def build_history(uid: int, chrono: list, images: Dict[int, str], transcripts: Dict[int, str],
+                  fresh_ids: Optional[set] = None, old_unanswered_ids: Optional[set] = None) -> List[Dict[str, Any]]:
     prefix = (config_data.get("ai_prefix") or "").strip()
+    fresh_ids = fresh_ids or set()
+    old_unanswered_ids = old_unanswered_ids or set()
     items: List[Dict[str, Any]] = []
+    prev_date = None
     for m in chrono:
+        gap = (m.date - prev_date).total_seconds() if (prev_date and m.date) else 0
+        prev_date = m.date or prev_date
         try:
             text = (m.raw_text or "").strip()
             if m.out:
@@ -773,7 +809,15 @@ def build_history(uid: int, chrono: list, images: Dict[int, str], transcripts: D
             if text:
                 parts.append(text)
             edited = " (tahrirlangan)" if getattr(m, "edit_date", None) else ""
-            line = f"[{fmt_short(m.date)}]{edited} " + (" ".join(parts) or "[Bo'sh xabar]")
+            if m.id in fresh_ids:
+                tag = "[YANGI] "
+            elif m.id in old_unanswered_ids:
+                tag = "[ESKI — javobsiz qolgan, endi dolzarb emas] "
+            else:
+                tag = ""
+            gap_mark = f"(... {fmt_gap(gap)} tanaffus ...)\n" if gap >= GAP_MARK_SECONDS else ""
+            line = (f"{gap_mark}{tag}[{fmt_short(m.date)}, {fmt_age(m.date)}]{edited} "
+                    + (" ".join(parts) or "[Bo'sh xabar]"))
             if m.id in images:
                 items.append({"role": "user", "content": [
                     {"type": "text", "text": line},
@@ -835,13 +879,16 @@ def build_system_prompt(uid: int, ucfg: Dict[str, Any]) -> str:
 TOKEN_RE = re.compile(r"\[(WAIT_MORE|NO_REPLY)\]")
 OWNER_TAG_RE = re.compile(r"\[Hisob egasi[^\]]*\]:?\s*")
 LEADING_TS_RE = re.compile(r"^\s*\[(bugun|kecha|\d{1,2}\.\d{1,2})[^\]]*\]\s*")
+MARKER_RE = re.compile(r"\[(YANGI|ESKI)[^\]]*\]\s*|\(\.\.\.[^)]*tanaffus[^)]*\)\s*")
 
 
 def clean_reply(text: str) -> Tuple[str, set]:
     flags = set(TOKEN_RE.findall(text or ""))
     t = TOKEN_RE.sub("", text or "")
     t = OWNER_TAG_RE.sub("", t)
+    t = MARKER_RE.sub("", t)
     t = LEADING_TS_RE.sub("", t)
+    t = MARKER_RE.sub("", t)
     prefix = (config_data.get("ai_prefix") or "").strip()
     t = t.strip()
     if prefix and t.startswith(prefix):
@@ -895,9 +942,25 @@ async def process_user_turn(uid: int, reason: str = "yangi xabar", extra_wait: b
         last_out_idx = max((i for i, m in enumerate(chrono) if m.out), default=-1)
         unanswered = [m for m in chrono[last_out_idx + 1:] if not m.out]
 
-        transcripts = await collect_transcripts(uid, unanswered)
-        images = await collect_images(uid, unanswered)
-        history = build_history(uid, chrono, images, transcripts)
+        # Faqat YANGI xabarlarga javob beriladi; javobsiz qolib ketgan eski xabarlar faqat kontekst
+        window = cfg_int("reply_window_minutes")
+        if reason == "pauza tugadi":
+            # pauza paytida kelgan xabarlar pauza tugaguncha "eskirib" qolmasin
+            window = max(window, cfg_int("owner_write_pause_minutes"), cfg_int("owner_read_pause_minutes")) + 5
+        now_utc = datetime.now(timezone.utc)
+        fresh = [m for m in unanswered if (now_utc - m.date).total_seconds() <= window * 60]
+        old_unanswered = [m for m in unanswered if m not in fresh]
+        if not fresh and not edit_note:
+            note(uid, f"o'tkazildi ({reason}): javobsiz xabarlar eski ({fmt_age(unanswered[-1].date) if unanswered else '?'}) "
+                      f"— hozir yozilgandek javob berilmaydi")
+            return
+        if old_unanswered:
+            logger.info(f"[{ulabel(uid)}] {len(old_unanswered)} ta eski javobsiz xabar faqat kontekst sifatida olindi")
+
+        transcripts = await collect_transcripts(uid, fresh)
+        images = await collect_images(uid, fresh)
+        history = build_history(uid, chrono, images, transcripts,
+                                fresh_ids={m.id for m in fresh}, old_unanswered_ids={m.id for m in old_unanswered})
 
         if edit_note:
             if history and history[-1]["role"] == "user":
@@ -1497,6 +1560,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <div class="grid">
       <div><label>AI ko'radigan oxirgi xabarlar soni</label><input type="number" id="context_messages" min="4" max="60"></div>
       <div><label>Faqat oxirgi necha soat (eski kunlar kirmaydi)</label><input type="number" id="context_hours" min="1" max="168"></div>
+      <div><label>"Yangi xabar" oynasi (daqiqa) — bundan eski javobsiz xabarlarga javob yozilmaydi</label><input type="number" id="reply_window_minutes" min="5" max="1440"></div>
       <div><label>Bir javobda ko'riladigan rasmlar (0 = o'chiq)</label><input type="number" id="max_images" min="0" max="5"></div>
       <div><label>Ovozli xabar maks. uzunligi (s)</label><input type="number" id="max_voice_seconds" min="5" max="120"></div>
     </div>
@@ -1543,7 +1607,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <div id="toast" class="toast"></div>
 
 <script>
-const NUM = ['debounce_seconds','wait_more_seconds','max_wait_seconds','owner_write_pause_minutes','owner_read_pause_minutes','context_messages','context_hours','max_images','max_voice_seconds'];
+const NUM = ['debounce_seconds','wait_more_seconds','max_wait_seconds','owner_write_pause_minutes','owner_read_pause_minutes','context_messages','context_hours','reply_window_minutes','max_images','max_voice_seconds'];
 const BOOL = ['enabled','pause_on_owner_read','answer_after_pause','asr_enabled'];
 const TXT = ['ai_prefix','timezone','global_prompt'];
 let state = {}, lastStatus = null, lastLogId = 0, logLines = [], dirty = false;
