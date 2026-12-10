@@ -74,6 +74,7 @@ pending_media_paths: Dict[int, List[str]] = {}
 owner_active_until: Dict[int, float] = {}     # egasi aralashganda AI pauza vaqti (sekund)
 recent_senders: Dict[int, Dict[str, Any]] = {}  # oxirgi yozgan odamlar keshi
 user_locks: Dict[int, asyncio.Lock] = {}
+ai_sent_ids: set = set()  # AI o'zi yuborgan xabarlar (chat_id, msg_id) — "egasi yozdi" deb hisoblanmasin
 
 deepseek_sem = asyncio.Semaphore(20)
 ds_client = AsyncOpenAI(
@@ -192,9 +193,10 @@ async def ask_deepseek_flash(
     history_messages: List[Dict[str, Any]],
 ) -> Optional[str]:
     if not DEEPSEEK_API_KEY:
+        logger.error("DEEPSEEK_API_KEY .env da topilmadi — AI javob yoza olmaydi!")
         return None
 
-    messages = [{"role": "system", "content": system_prompt}] + history_messages
+    messages =[{"role": "system", "content": system_prompt}] + history_messages
 
     for attempt in range(3):
         try:
@@ -337,7 +339,16 @@ async def process_user_turn(user_id: int, extra_wait: bool = False):
         await asyncio.sleep(max(1, delay))
     except asyncio.CancelledError:
         return
+    try:
+        await _process_user_turn_inner(user_id, extra_wait)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Oldin bu yerdagi xatolar jimgina yo'qolib ketardi — endi logda ko'rinadi
+        logger.exception(f"[{user_id}] Javob tayyorlashda kutilmagan xato")
 
+
+async def _process_user_turn_inner(user_id: int, extra_wait: bool = False):
     lock = get_user_lock(user_id)
     async with lock:
         # Tekshiramiz: tizim va foydalanuvchi hali ham yoniqmi?
@@ -397,6 +408,7 @@ async def process_user_turn(user_id: int, extra_wait: bool = False):
                 reply = await ask_deepseek_flash(full_system_prompt, history)
 
             if not reply:
+                logger.warning(f"[{user_id}] DeepSeek bo'sh javob qaytardi (API kalit / model / balansni tekshiring).")
                 return
 
             # Chala gap -> yana bir marta kutish
@@ -418,7 +430,8 @@ async def process_user_turn(user_id: int, extra_wait: bool = False):
             prefix = (config_data.get("ai_prefix") or "").strip()
             final_text = f"{prefix}\n{reply}" if prefix else reply
 
-            await tg_client.send_message(user_id, final_text)
+            sent = await tg_client.send_message(user_id, final_text)
+            ai_sent_ids.add((user_id, sent.id))
             logger.info(f"[{user_id}] AI javob yubordi.")
         finally:
             cleanup_temp_files(temp_files)
@@ -446,12 +459,25 @@ async def on_incoming_message(event):
         "time": time.strftime("%H:%M"),
     }
 
+    logger.info(f"[{user_id}] Yangi xabar: {full_name} {username}: {recent_senders[user_id]['last_text']!r}")
+
     if not config_data.get("enabled", True):
+        logger.info(f"[{user_id}] Umumiy AI tizimi o'chirilgan — javob yo'q.")
         return
 
     user_cfg = config_data.get("allowed_users", {}).get(str(user_id))
-    if not user_cfg or not user_cfg.get("enabled", True):
+    if not user_cfg:
+        logger.info(
+            f"[{user_id}] Bu odam oq ro'yxatda yo'q — javob yo'q. "
+            f"Admin panelda 'Ruxsat berilgan odamlar' ga ID {user_id} ni qo'shing."
+        )
         return
+    if not user_cfg.get("enabled", True):
+        logger.info(f"[{user_id}] Bu odam ro'yxatda, lekin 'Faol' belgisi o'chiq — javob yo'q.")
+        return
+    if time.time() < owner_active_until.get(user_id, 0):
+        left = int(owner_active_until[user_id] - time.time())
+        logger.info(f"[{user_id}] Egasi yaqinda o'zi yozgani uchun AI pauzada (yana {left}s).")
 
     # Agar rasm kelsa, hozir yuklab paketga qo'shib qo'yamiz
     if event.photo:
@@ -472,6 +498,11 @@ async def on_outgoing_message(event):
     if not event.is_private:
         return
     chat_id = event.chat_id
+    if chat_id == (await tg_client.get_me(input_peer=True)).user_id:
+        return  # Saved Messages (config xabari) — e'tibor bermaymiz
+    if (chat_id, event.id) in ai_sent_ids:
+        ai_sent_ids.discard((chat_id, event.id))
+        return
     prefix = (config_data.get("ai_prefix") or "").strip()
     text = (event.raw_text or "").strip()
 
@@ -848,7 +879,16 @@ async def on_startup():
         return
     me = await tg_client.get_me()
     logger.info(f"Telegram ulandi: {me.first_name} (@{me.username})")
+    if not DEEPSEEK_API_KEY:
+        logger.error("DEEPSEEK_API_KEY .env da topilmadi — AI javob yoza olmaydi!")
     await load_config_from_saved_messages()
+    users = config_data.get("allowed_users", {})
+    logger.info(
+        f"AI tizimi: {'YONIQ' if config_data.get('enabled', True) else 'OCHIRILGAN'}; "
+        f"oq ro'yxatda {len(users)} ta odam: {list(users.keys())}"
+    )
+    if not users:
+        logger.warning("Oq ro'yxat bo'sh! AI hech kimga javob bermaydi. Admin panelda odam qo'shing.")
 
 
 @app.on_event("shutdown")
