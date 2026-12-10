@@ -122,6 +122,8 @@ MAX_SINGLE_IMG_BYTES = 5 * 1024 * 1024    # bitta rasm (RAM uchun)
 MAX_VOICE_BYTES = 8 * 1024 * 1024         # DeepSeek ASR chegarasi
 READ_AFTER_AI_IGNORE_SEC = 20             # AI yozgandan keyin server o'zi "o'qildi" qiladi — buni egasi deb hisoblamaymiz
 SESSION_MAX_AGE = 30 * 86400
+GLOBAL_PROMPT_MAX = 8000
+USER_PROMPT_MAX = 4000
 
 DEFAULT_GLOBAL_PROMPT = """Sen hisob egasining shaxsiy AI yordamchisisan. Egasi hozir band, uning o'rniga qisqa javob berasan. O'zingni inson deb ko'rsatma; so'rashsa, AI yordamchi ekaningni ayt.
 Qoidalar:
@@ -215,7 +217,7 @@ def sanitize_config(raw: Any) -> Dict[str, Any]:
     if "ai_prefix" in raw:
         cfg["ai_prefix"] = str(raw.get("ai_prefix") or "").strip()[:32]
     gp = str(raw.get("global_prompt") or "").strip()
-    cfg["global_prompt"] = gp[:6000] if gp else DEFAULT_GLOBAL_PROMPT
+    cfg["global_prompt"] = gp[:GLOBAL_PROMPT_MAX] if gp else DEFAULT_GLOBAL_PROMPT
     tz = str(raw.get("timezone") or "").strip()
     if _tz_valid(tz):
         cfg["timezone"] = tz
@@ -226,7 +228,7 @@ def sanitize_config(raw: Any) -> Dict[str, Any]:
             continue
         users[uid] = {
             "name": str(v.get("name") or "Foydalanuvchi")[:64],
-            "prompt": str(v.get("prompt") or "")[:2000],
+            "prompt": str(v.get("prompt") or "")[:USER_PROMPT_MAX],
             "enabled": bool(v.get("enabled", True)),
         }
     cfg["allowed_users"] = users
@@ -868,11 +870,18 @@ def build_system_prompt(uid: int, ucfg: Dict[str, Any]) -> str:
         hours=cfg_int("context_hours"),
     )
     name = (ucfg.get("name") or "").strip()
-    if name and name != "Foydalanuvchi":
-        s += f"\n\nSuhbatdosh: {name}."
     custom = (ucfg.get("prompt") or "").strip()
+    s += "\n\n=== SHU SUHBATDOSH UCHUN SHAXSIY KO'RSATMA (ENG MUHIM) ==="
+    if name and name != "Foydalanuvchi":
+        s += f"\nSuhbatdosh: {name}."
     if custom:
-        s += f"\n\n--- Ushbu suhbatdosh uchun maxsus ko'rsatma ---\n{custom}"
+        s += (f"\n{custom}\n"
+              "Bu shaxsiy ko'rsatma umumiy ko'rsatmadan USTUN turadi: ular zid bo'lsa, shaxsiy ko'rsatmaga amal qil "
+              "(faqat yuqoridagi texnik qoidalar o'zgarmaydi).")
+    else:
+        s += "\nAlohida shaxsiy ko'rsatma yo'q — umumiy ko'rsatmaga amal qil."
+    s += ("\nKo'rsatmalar yaqinda o'zgargan bo'lishi mumkin: tarixdagi oldingi javoblaringning uslubini, ohangini "
+          "yoki tilini takrorlama — har doim aynan HOZIRGI ko'rsatmalarga amal qil.")
     return s
 
 
@@ -974,6 +983,9 @@ async def process_user_turn(uid: int, reason: str = "yangi xabar", extra_wait: b
             return
 
         system_prompt = build_system_prompt(uid, ucfg)
+        custom_len = len((ucfg.get("prompt") or "").strip())
+        logger.info(f"[{ulabel(uid)}] AI ga so'rov: shaxsiy prompt "
+                    f"{'bor (' + str(custom_len) + ' belgi)' if custom_len else 'yoq'}, {len(fresh)} ta yangi xabar")
         async with tg_client.action(peer, "typing"):
             reply, err = await ask_deepseek(system_prompt, history)
             if reply is None and images:
@@ -1428,6 +1440,15 @@ async def api_resume_user(uid: int):
     return {"ok": True}
 
 
+@app.get("/api/user/{uid}/prompt", dependencies=[Depends(require_auth)])
+async def api_prompt_preview(uid: int):
+    """AI ga aynan qanday system prompt borishini ko'rsatadi (saqlangan sozlamalar bo'yicha)."""
+    ucfg = user_cfg(uid)
+    if not ucfg:
+        raise HTTPException(status_code=404, detail="Bu odam ro'yxatda yo'q")
+    return {"prompt": build_system_prompt(uid, ucfg)}
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "tg_connected": tg_client.is_connected(), "time": now_local().isoformat()}
@@ -1572,8 +1593,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 
   <div class="card cfg">
     <h3>Umumiy ko'rsatma (prompt)</h3>
-    <textarea id="global_prompt" rows="9"></textarea>
-    <small class="muted">Vaqt, rasm/media, [NO_REPLY] / [WAIT_MORE] kabi texnik qoidalar kod ichida avtomatik qo'shiladi.</small>
+    <textarea id="global_prompt" rows="9" maxlength="8000"></textarea>
+    <small class="muted">Vaqt, rasm/media, [NO_REPLY] / [WAIT_MORE] kabi texnik qoidalar kod ichida avtomatik qo'shiladi.
+    Har bir odamning shaxsiy roli shu umumiy ko'rsatmadan ustun turadi. AI ga aynan nima borishini odam yonidagi "👁 Prompt" tugmasi bilan ko'ring.</small>
   </div>
 
   <div class="card">
@@ -1605,6 +1627,16 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div id="toast" class="toast"></div>
+<div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:20;padding:20px;overflow:auto">
+  <div class="card" style="max-width:760px;margin:20px auto">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h3 style="margin:0">AI ga boradigan to'liq prompt</h3>
+      <button id="modalClose" class="btn btn-sm" style="background:#475569">Yopish</button>
+    </div>
+    <small class="muted">Saqlangan sozlamalar bo'yicha (saqlanmagan o'zgarish bo'lsa, avval avtomatik saqlanadi).</small>
+    <pre id="modalBody" style="white-space:pre-wrap;word-break:break-word;font-size:13px;background:#020617;padding:12px;border-radius:10px;margin-top:10px"></pre>
+  </div>
+</div>
 
 <script>
 const NUM = ['debounce_seconds','wait_more_seconds','max_wait_seconds','owner_write_pause_minutes','owner_read_pause_minutes','context_messages','context_hours','reply_window_minutes','max_images','max_voice_seconds'];
@@ -1673,6 +1705,7 @@ function renderUsers() {
         <div class="row"><strong>${esc(u.name || 'Foydalanuvchi')}</strong><span class="badge">ID: ${esc(uid)}</span><span class="badge" id="st_${esc(uid)}"></span></div>
         <div class="row">
           <label class="row" style="margin:0;cursor:pointer"><input type="checkbox" class="u-enabled" data-uid="${esc(uid)}" ${u.enabled ? 'checked' : ''}> Faol</label>
+          <button class="btn btn-sm u-preview" style="background:#475569" data-uid="${esc(uid)}">👁 Prompt</button>
           <button class="btn btn-amber btn-sm u-pause" data-uid="${esc(uid)}">⏸ Pauza</button>
           <button class="btn btn-green btn-sm u-resume" data-uid="${esc(uid)}">▶ Davom</button>
           <button class="btn btn-red btn-sm u-del" data-uid="${esc(uid)}">O'chirish</button>
@@ -1680,7 +1713,7 @@ function renderUsers() {
       </div>
       <div class="small muted" id="ev_${esc(uid)}" style="margin-bottom:6px"></div>
       <label>Shaxsiy rol / gaplashish uslubi:</label>
-      <textarea rows="2" class="u-prompt" data-uid="${esc(uid)}">${esc(u.prompt || '')}</textarea>
+      <textarea rows="3" maxlength="4000" class="u-prompt" data-uid="${esc(uid)}">${esc(u.prompt || '')}</textarea>
     </div>`;
   }).join('');
   updateUserStatuses();
@@ -1777,7 +1810,15 @@ document.addEventListener('input', e => {
 document.addEventListener('click', async e => {
   const t = e.target.closest('button'); if (!t) return;
   const uid = t.dataset.uid;
-  if (t.classList.contains('u-pause')) {
+  if (t.classList.contains('u-preview')) {
+    if (dirty) await save();
+    const r = await api('/api/user/' + uid + '/prompt');
+    const d = await r.json();
+    $('modalBody').textContent = d.prompt || d.detail || '';
+    $('modal').style.display = 'block';
+  } else if (t.id === 'modalClose') {
+    $('modal').style.display = 'none';
+  } else if (t.classList.contains('u-pause')) {
     const m = prompt('Necha daqiqaga pauza qilinsin?', '30');
     if (!m) return;
     await api('/api/user/' + uid + '/pause', {method: 'POST', body: JSON.stringify({minutes: parseInt(m) || 30})});
